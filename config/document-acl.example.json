@@ -1,0 +1,21 @@
+{
+  "defaults": {
+    "users": ["*"],
+    "channels": ["*"],
+    "sensitivity": "internal"
+  },
+  "rules": [
+    {
+      "pattern": "finance/**",
+      "users": ["U_FINANCE_1", "U_FINANCE_2"],
+      "channels": ["C_FINANCE"],
+      "sensitivity": "restricted"
+    },
+    {
+      "pattern": "slack_C_SUPPORT.md",
+      "users": ["*"],
+      "channels": ["C_SUPPORT"],
+      "sensitivity": "internal"
+    }
+  ]
+}

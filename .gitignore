@@ -1,0 +1,16 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# 사내 문서/벡터DB/상태는 커밋 금지
+data/chroma/
+data/documents/*
+!data/documents/.gitkeep
+data/state/
+.db/
+
+# 봇 실행 로그
+data/logs/
