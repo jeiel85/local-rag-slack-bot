@@ -43,7 +43,12 @@ python -m venv .venv
 source .venv/bin/activate
 
 pip install -r requirements.txt
+
+# Windows
 copy .env.example .env
+
+# macOS/Linux
+cp .env.example .env
 ```
 
 `.env`에서 최소한 다음 값을 설정합니다.
@@ -57,8 +62,10 @@ ACCESS_CONTROL_MODE=allowlist
 ALLOWED_USER_IDS=U0123456789
 ALLOWED_CHANNEL_IDS=C0123456789
 ADMIN_USER_IDS=U0123456789
-LOG_HASH_SALT=충분히-긴-임의의-비밀문자열
+LOG_HASH_SALT=충분히-긴-임의의-비밀문자열-여기를-실제-값으로-교체
 ```
+
+`.env.example`의 `LOG_HASH_SALT` 기본값(`replace-with-random-secret`)은 안전하지 않은 placeholder로 등록되어 있어 **반드시 16자 이상의 고유한 값으로 교체**해야 합니다. 교체하지 않으면 `LOG_ID_MODE=hash`(기본값) 상태에서 `preflight.py`와 `app.py`가 설정 오류로 즉시 종료됩니다.
 
 `ACCESS_CONTROL_MODE=allowlist`가 기본입니다. 허용 목록이 비어 있으면 봇이 시작 단계에서 설정 오류로 종료됩니다. 모든 사용자를 허용해야 하는 명확한 사유가 있을 때만 `allow_all`을 사용하세요.
 
@@ -108,6 +115,8 @@ python scripts/preflight.py
 - PPTX
 
 기본 위치는 `data/documents/`입니다. 하위 폴더 구조가 출처에 그대로 보존되므로 동일한 파일명이 있어도 구분됩니다.
+
+저장소를 처음 받으면 `data/documents/`는 비어 있습니다(`.gitkeep`만 존재). 지원 형식 문서를 최소 몇 개는 넣어야 하며, 그렇지 않으면 6장의 `python scripts/ingest.py`가 청크 수 최소값(`MIN_CHUNKS`, 기본 10)을 채우지 못해 `인덱싱할 청크가 없습니다.`를 출력하고 종료 코드 1로 실패합니다.
 
 문서별 접근제어가 필요하면 `config/document-acl.example.json`을 참고하여 다음 파일을 만듭니다.
 
