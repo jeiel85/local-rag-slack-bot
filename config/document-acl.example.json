@@ -9,7 +9,8 @@
       "pattern": "finance/**",
       "users": ["U_FINANCE_1", "U_FINANCE_2"],
       "channels": ["C_FINANCE"],
-      "sensitivity": "restricted"
+      "sensitivity": "restricted",
+      "domain": "finance"
     },
     {
       "pattern": "slack_C_SUPPORT.md",

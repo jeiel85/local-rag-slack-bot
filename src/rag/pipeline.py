@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import re
 
-from config import config
+from config import __version__, config
 from src.providers import get_embedding, get_llm
-from src.rag.vectorstore import VectorStore
+from src.rag.vectorstore import VectorStore, hybrid_rerank
+from src.security.domains import allowed_domains, known_domains
 from src.security.pii import mask_pii
 
 SYSTEM_PROMPT = """당신은 사내 문서 기반 Q&A 도우미입니다.
@@ -82,7 +83,38 @@ class RagPipeline:
     def __init__(self) -> None:
         self.llm = get_llm()
         self.embedding = get_embedding()
-        self.store = VectorStore()
+        if config.security_domain_isolation:
+            self.store = None
+            self._domain_stores: dict[str, VectorStore] = {}
+        else:
+            self.store = VectorStore()
+
+    def _domain_store(self, domain: str) -> VectorStore:
+        store = self._domain_stores.get(domain)
+        if store is None:
+            store = VectorStore(domain=domain)
+            self._domain_stores[domain] = store
+        return store
+
+    def _query_domains(
+        self,
+        domains: set[str],
+        query_embedding,
+        top_k: int,
+        *,
+        user_id: str | None,
+        channel_id: str | None,
+        admin: bool,
+        query_text: str | None = None,
+    ) -> list[dict]:
+        merged: list[dict] = []
+        for domain in sorted(domains):
+            store = self._domain_store(domain)
+            merged.extend(store.query(query_embedding, top_k, user_id=user_id, channel_id=channel_id, admin=admin))
+        merged.sort(key=lambda hit: float(hit.get("distance", 1.0)))
+        if config.hybrid_retrieval_enabled and query_text and len(merged) > 1:
+            merged = hybrid_rerank(query_text, merged)
+        return merged[:top_k]
 
     def answer(
         self,
@@ -99,13 +131,26 @@ class RagPipeline:
             return _CHITCHAT_REPLY
 
         q_vec = self.embedding.embed([question])[0]
-        hits = self.store.query(
-            q_vec,
-            config.top_k,
-            user_id=user_id,
-            channel_id=channel_id,
-            admin=admin,
-        )
+        if config.security_domain_isolation:
+            domains = allowed_domains(user_id, channel_id, admin=admin)
+            hits = self._query_domains(
+                domains,
+                q_vec,
+                config.top_k,
+                user_id=user_id,
+                channel_id=channel_id,
+                admin=admin,
+                query_text=question,
+            )
+        else:
+            hits = self.store.query(
+                q_vec,
+                config.top_k,
+                user_id=user_id,
+                channel_id=channel_id,
+                admin=admin,
+                query_text=question,
+            )
         if not hits or float(hits[0].get("distance", 1.0)) > config.distance_max:
             return self._clarify(question)
 
@@ -179,6 +224,7 @@ class RagPipeline:
     def health(self) -> dict:
         chat_model = config.openai_chat_model if config.llm_backend == "openai" else config.ollama_chat_model
         status: dict = {
+            "version": __version__,
             "chunks": -1,
             "ollama_ok": False,
             "chat_model": chat_model,
@@ -186,11 +232,27 @@ class RagPipeline:
             "embed_model": config.ollama_embed_model,
         }
         try:
-            status["chunks"] = self.store.count()
-            manifest = self.store.active_manifest
-            status["collection"] = manifest.get("collection")
-            status["activated_at"] = manifest.get("activated_at")
-            status["validation"] = manifest.get("validation", {})
+            if config.security_domain_isolation:
+                domains_status: dict[str, dict] = {}
+                total = 0
+                for domain in known_domains():
+                    store = self._domain_store(domain)
+                    count = store.count()
+                    manifest = store.active_manifest
+                    domains_status[domain] = {
+                        "chunks": count,
+                        "collection": manifest.get("collection"),
+                        "activated_at": manifest.get("activated_at"),
+                    }
+                    total += max(count, 0)
+                status["domains"] = domains_status
+                status["chunks"] = total
+            else:
+                status["chunks"] = self.store.count()
+                manifest = self.store.active_manifest
+                status["collection"] = manifest.get("collection")
+                status["activated_at"] = manifest.get("activated_at")
+                status["validation"] = manifest.get("validation", {})
         except Exception as exc:  # noqa: BLE001
             status["store_error"] = str(exc)
         try:

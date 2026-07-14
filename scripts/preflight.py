@@ -15,8 +15,9 @@ if hasattr(sys.stdout, "reconfigure"):
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from config import config, validate_config  # noqa: E402
+from config import __version__, config, validate_config  # noqa: E402
 from src.ingest.acl import load_acl_policy  # noqa: E402
+from src.security.domains import known_domains, load_domain_policy  # noqa: E402
 
 
 DEPENDENCIES = {
@@ -38,6 +39,7 @@ def check(label: str, ok: bool, detail: str = "") -> bool:
 
 
 def main() -> int:
+    print(f"버전: {__version__}")
     all_ok = True
 
     errors = validate_config(require_slack=True)
@@ -59,6 +61,13 @@ def main() -> int:
             check("문서 ACL", True, f"규칙 {len(policy.get('rules', []))}개")
         except Exception as exc:  # noqa: BLE001
             all_ok &= check("문서 ACL", False, str(exc))
+
+    if config.security_domain_isolation:
+        try:
+            policy = load_domain_policy()
+            all_ok &= check("보안 도메인 정책", True, f"도메인 {len(known_domains(policy))}개: {', '.join(known_domains(policy))}")
+        except ValueError as exc:
+            all_ok &= check("보안 도메인 정책", False, str(exc))
 
     probe_path = Path(config.rebuild_probe_file)
     try:

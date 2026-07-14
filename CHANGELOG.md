@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Added persistent (SQLite) Slack event idempotency, replacing the in-memory dedup cache.
+- Added per-user rate limiting (token bucket) and per-user concurrency cap.
+- Added opt-in hybrid retrieval: BM25 reciprocal-rank-fusion reranking within the dense overfetch window.
+- Added opt-in security-domain collection isolation with independent per-domain rebuild/validate/rollback.
+- Added `scripts/calibrate_thresholds.py` for precision/recall/F1-based `DISTANCE_MAX` calibration.
+- Pinned `requirements.txt` to exact installed versions.
+- Added GitHub Actions CI running the unit test suite.
+- Added `__version__` and exposed it in `상태`/preflight output.
+- Added `docs/gate-a-checklist.md` execution runbook.
+
 ## 2.0.0-hardening
 
 - Added secure-by-default Slack allowlist configuration.

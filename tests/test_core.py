@@ -50,6 +50,14 @@ class AclTests(unittest.TestCase):
         self.assertEqual(result["acl_users"], "U2")
         self.assertEqual(result["acl_channels"], "C1")
 
+    def test_domain_defaults_to_public_and_rule_can_override(self):
+        policy = {
+            "defaults": {"users": ["*"], "channels": ["*"]},
+            "rules": [{"pattern": "finance/**", "domain": "finance"}],
+        }
+        self.assertEqual(resolve_acl(policy, "general/readme.md")["domain"], "public")
+        self.assertEqual(resolve_acl(policy, "finance/payroll.md")["domain"], "finance")
+
     def test_document_acl_requires_both_dimensions(self):
         meta = {"acl_users": "U1,U2", "acl_channels": "C1"}
         self.assertTrue(access.document_access_allowed(meta, "U1", "C1"))
@@ -113,6 +121,25 @@ class IndexPointerTests(unittest.TestCase):
                 self.assertEqual(loaded["chunk_count"], 12)
                 raw = json.loads((Path(tmp) / "active_index.json").read_text(encoding="utf-8"))
                 self.assertEqual(raw["source_fingerprint"], "abc")
+
+    def test_domain_scoped_manifest_is_independent_of_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = SimpleNamespace(chroma_path=tmp, collection_name="docs", index_keep_versions=3)
+            with patch.object(index_manager, "config", fake):
+                index_manager.activate_index(
+                    "docs__dom_finance__v20260101T000000Z_deadbeef",
+                    chunk_count=5,
+                    embedding_model="bge-m3",
+                    source_fingerprint="fin",
+                    domain="finance",
+                )
+                finance_manifest = index_manager.read_active_manifest("finance")
+                default_manifest = index_manager.read_active_manifest()
+                self.assertEqual(
+                    finance_manifest["collection"], "docs__dom_finance__v20260101T000000Z_deadbeef"
+                )
+                self.assertTrue(default_manifest.get("legacy"))
+                self.assertNotEqual(finance_manifest["collection"], default_manifest["collection"])
 
 
 if __name__ == "__main__":

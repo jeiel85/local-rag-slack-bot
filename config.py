@@ -12,6 +12,9 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+# CHANGELOG.md 헤딩 및 릴리즈 태그와 동기화한다.
+__version__ = "2.0.0-hardening"
+
 
 def _csv(name: str) -> tuple[str, ...]:
     return tuple(x.strip() for x in os.getenv(name, "").split(",") if x.strip())
@@ -59,9 +62,20 @@ class Config:
     rebuild_probe_file: str = os.getenv("REBUILD_PROBE_FILE", "./config/rebuild_probes.json")
     require_rebuild_probes: bool = _bool("REQUIRE_REBUILD_PROBES", False)
 
+    # --- 하이브리드 검색(BM25 재랭킹) ---
+    # dense 검색으로 이미 좁혀진 후보군 안에서만 BM25 순위를 함께 반영한다(전체 코퍼스 재인덱싱 불필요).
+    hybrid_retrieval_enabled: bool = _bool("HYBRID_RETRIEVAL_ENABLED", False)
+    hybrid_rrf_k: int = int(os.getenv("HYBRID_RRF_K", "60"))
+
     # --- 기반 데이터 / 문서 ACL ---
     documents_path: str = os.getenv("DOCUMENTS_PATH", "./data/documents")
     document_acl_file: str = os.getenv("DOCUMENT_ACL_FILE", ".rag-acl.json")
+
+    # --- 보안 도메인별 컬렉션 분리 (opt-in) ---
+    # true면 문서 ACL의 domain 필드에 따라 별도 Chroma 컬렉션으로 물리 분리한다.
+    # false(기본)면 기존과 동일하게 단일 컬렉션 + 사후 ACL 필터만 적용된다.
+    security_domain_isolation: bool = _bool("SECURITY_DOMAIN_ISOLATION", False)
+    security_domain_policy_file: str = os.getenv("SECURITY_DOMAIN_POLICY_FILE", "./config/security-domains.json")
 
     # --- Slack ---
     slack_bot_token: str = os.getenv("SLACK_BOT_TOKEN", "")
@@ -82,6 +96,16 @@ class Config:
     # --- 처리량 제어 ---
     worker_count: int = int(os.getenv("WORKER_COUNT", "2"))
     worker_queue_size: int = int(os.getenv("WORKER_QUEUE_SIZE", "20"))
+
+    # --- Slack 이벤트 영속 idempotency ---
+    event_store_path: str = os.getenv("EVENT_STORE_PATH", "./data/state/events.db")
+    event_store_retention_days: int = int(os.getenv("EVENT_STORE_RETENTION_DAYS", "7"))
+
+    # --- 사용자별 rate limiting ---
+    rate_limit_per_user_per_min: float = float(os.getenv("RATE_LIMIT_PER_USER_PER_MIN", "6"))
+    rate_limit_admin_per_min: float = float(os.getenv("RATE_LIMIT_ADMIN_PER_MIN", "20"))
+    rate_limit_burst: int = int(os.getenv("RATE_LIMIT_BURST", "3"))
+    max_concurrent_per_user: int = int(os.getenv("MAX_CONCURRENT_PER_USER", "1"))
 
     # --- 로그 ---
     log_max_bytes: int = int(os.getenv("LOG_MAX_BYTES", str(5 * 1024 * 1024)))
@@ -118,6 +142,16 @@ def validate_config(*, require_slack: bool = False) -> list[str]:
         errors.append("WORKER_COUNT는 1 이상이어야 합니다.")
     if config.worker_queue_size < 0:
         errors.append("WORKER_QUEUE_SIZE는 0 이상이어야 합니다.")
+    if config.event_store_retention_days < 0:
+        errors.append("EVENT_STORE_RETENTION_DAYS는 0 이상이어야 합니다.")
+    if config.rate_limit_per_user_per_min <= 0:
+        errors.append("RATE_LIMIT_PER_USER_PER_MIN은 0보다 커야 합니다.")
+    if config.rate_limit_admin_per_min <= 0:
+        errors.append("RATE_LIMIT_ADMIN_PER_MIN은 0보다 커야 합니다.")
+    if config.rate_limit_burst < 1:
+        errors.append("RATE_LIMIT_BURST는 1 이상이어야 합니다.")
+    if config.max_concurrent_per_user < 1:
+        errors.append("MAX_CONCURRENT_PER_USER는 1 이상이어야 합니다.")
     if config.top_k < 1:
         errors.append("TOP_K는 1 이상이어야 합니다.")
     if config.retrieval_overfetch < 1:

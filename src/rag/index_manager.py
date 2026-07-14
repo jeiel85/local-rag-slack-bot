@@ -19,8 +19,9 @@ _VERSION_MARK = "__v"
 _SAFE = re.compile(r"[^a-zA-Z0-9_-]+")
 
 
-def pointer_path() -> Path:
-    return Path(config.chroma_path) / "active_index.json"
+def pointer_path(domain: str | None = None) -> Path:
+    suffix = f"__{_safe_base(domain)}" if domain else ""
+    return Path(config.chroma_path) / f"active_index{suffix}.json"
 
 
 def _safe_base(name: str) -> str:
@@ -28,25 +29,29 @@ def _safe_base(name: str) -> str:
     return cleaned[:120]
 
 
-def version_prefix(base_name: str | None = None) -> str:
-    return f"{_safe_base(base_name or config.collection_name)}{_VERSION_MARK}"
+def version_prefix(base_name: str | None = None, domain: str | None = None) -> str:
+    base = _safe_base(base_name or config.collection_name)
+    if domain:
+        base = f"{base}__dom_{_safe_base(domain)}"
+    return f"{base}{_VERSION_MARK}"
 
 
-def new_version_name(base_name: str | None = None) -> str:
+def new_version_name(base_name: str | None = None, domain: str | None = None) -> str:
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    return f"{version_prefix(base_name)}{stamp}_{uuid.uuid4().hex[:8]}"
+    return f"{version_prefix(base_name, domain)}{stamp}_{uuid.uuid4().hex[:8]}"
 
 
-def read_active_manifest() -> dict[str, Any]:
-    path = pointer_path()
+def read_active_manifest(domain: str | None = None) -> dict[str, Any]:
+    path = pointer_path(domain)
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(raw, dict) and isinstance(raw.get("collection"), str):
             return raw
     except (OSError, json.JSONDecodeError):
         pass
-    # 구버전 호환: 포인터가 없으면 기존 고정 컬렉션명을 사용한다.
-    return {"collection": config.collection_name, "legacy": True}
+    # 구버전 호환: 포인터가 없으면 기존 고정 컬렉션명(도메인이 있으면 도메인 접미사 포함)을 사용한다.
+    fallback = f"{config.collection_name}__dom_{_safe_base(domain)}" if domain else config.collection_name
+    return {"collection": fallback, "legacy": True}
 
 
 def activate_index(
@@ -56,8 +61,9 @@ def activate_index(
     embedding_model: str,
     source_fingerprint: str,
     validation: dict | None = None,
+    domain: str | None = None,
 ) -> dict[str, Any]:
-    path = pointer_path()
+    path = pointer_path(domain)
     path.parent.mkdir(parents=True, exist_ok=True)
     manifest: dict[str, Any] = {
         "collection": collection_name,
@@ -66,6 +72,7 @@ def activate_index(
         "embedding_model": embedding_model,
         "source_fingerprint": source_fingerprint,
         "validation": validation or {},
+        "domain": domain,
     }
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
@@ -109,10 +116,10 @@ def collection_exists(client, name: str) -> bool:
     return name in set(collection_names(client))
 
 
-def cleanup_old_versions(client, *, active_name: str, keep: int | None = None) -> list[str]:
+def cleanup_old_versions(client, *, active_name: str, domain: str | None = None, keep: int | None = None) -> list[str]:
     """활성 컬렉션과 최신 N개 버전을 보존하고 더 오래된 버전만 삭제한다."""
     keep_n = max(1, keep if keep is not None else config.index_keep_versions)
-    prefix = version_prefix()
+    prefix = version_prefix(domain=domain)
     versions = sorted((n for n in collection_names(client) if n.startswith(prefix)), reverse=True)
     protected = set(versions[:keep_n]) | {active_name}
     deleted: list[str] = []

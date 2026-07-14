@@ -1,11 +1,11 @@
-slack-bolt>=1.18
-slack-sdk>=3.21
-ollama>=0.3
-chromadb>=0.5
-python-dotenv>=1.0
+slack-bolt==1.29.0
+slack-sdk==3.43.0
+ollama==0.6.2
+chromadb==1.5.9
+python-dotenv==1.2.2
 # 기반 데이터 멀티포맷 로더 (doc/xls/ppt). md/슬랙(md)은 표준 라이브러리로 처리
-python-docx>=1.1
-openpyxl>=3.1
-python-pptx>=0.6
+python-docx==1.2.0
+openpyxl==3.1.5
+python-pptx==1.0.2
 # 클라우드(외부 API) 전환: 생성을 OpenAI로(하이브리드 — 임베딩은 ollama 유지)
-openai>=1.0
+openai==2.45.0

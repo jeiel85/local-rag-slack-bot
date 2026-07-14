@@ -1,0 +1,12 @@
+{
+  "domains": {
+    "public": {
+      "users": ["*"],
+      "channels": ["*"]
+    },
+    "finance": {
+      "users": ["U_FINANCE_1", "U_FINANCE_2"],
+      "channels": ["C_FINANCE"]
+    }
+  }
+}

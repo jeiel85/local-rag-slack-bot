@@ -10,21 +10,42 @@ from pathlib import Path
 import chromadb
 
 from config import config
+from src.rag.bm25 import bm25_scores
 from src.rag.index_manager import pointer_path, read_active_manifest
 from src.security.access import document_access_allowed
 
 
+def hybrid_rerank(query_text: str, candidates: list[dict]) -> list[dict]:
+    """dense 순위(=candidates의 기존 순서)와 BM25 순위를 RRF로 융합해 재정렬한다.
+
+    각 hit의 dense distance 값 자체는 바꾸지 않는다 — 파이프라인의 confidence
+    gate(distance_max)는 계산된 순서상 1위 hit의 distance를 그대로 사용한다.
+    """
+    texts = [c["text"] for c in candidates]
+    scores = bm25_scores(query_text, texts)
+    bm25_order = sorted(range(len(candidates)), key=lambda i: scores[i], reverse=True)
+    bm25_rank_of = {idx: rank for rank, idx in enumerate(bm25_order)}
+    k = config.hybrid_rrf_k
+    fused_order = sorted(
+        range(len(candidates)),
+        key=lambda idx: (1.0 / (k + idx)) + (1.0 / (k + bm25_rank_of[idx])),
+        reverse=True,
+    )
+    return [candidates[idx] for idx in fused_order]
+
+
 class VectorStore:
-    def __init__(self, collection_name: str | None = None, *, create: bool = True) -> None:
+    def __init__(self, collection_name: str | None = None, *, create: bool = True, domain: str | None = None) -> None:
         self.client = chromadb.PersistentClient(path=config.chroma_path)
         self._fixed_name = collection_name
+        self._domain = domain
         self._pointer_mtime_ns: int | None = None
         self._manifest: dict = {}
         self.collection = self._open(collection_name, create=create)
 
     def _open(self, name: str | None, *, create: bool):
         if name is None:
-            self._manifest = read_active_manifest()
+            self._manifest = read_active_manifest(self._domain)
             name = self._manifest["collection"]
             self._pointer_mtime_ns = self._pointer_mtime()
             # 버전 포인터가 가리키는 컬렉션이 사라졌다면 빈 컬렉션을 자동 생성하지 않는다.
@@ -35,10 +56,9 @@ class VectorStore:
             return self.client.get_or_create_collection(name=name, metadata={"hnsw:space": "cosine"})
         return self.client.get_collection(name=name)
 
-    @staticmethod
-    def _pointer_mtime() -> int | None:
+    def _pointer_mtime(self) -> int | None:
         try:
-            return Path(pointer_path()).stat().st_mtime_ns
+            return Path(pointer_path(self._domain)).stat().st_mtime_ns
         except OSError:
             return None
 
@@ -48,7 +68,7 @@ class VectorStore:
         mtime = self._pointer_mtime()
         if mtime == self._pointer_mtime_ns:
             return
-        manifest = read_active_manifest()
+        manifest = read_active_manifest(self._domain)
         next_name = manifest["collection"]
         if next_name != self.collection.name:
             # 포인터가 잘못됐을 경우 기존 정상 핸들을 유지한다.
@@ -63,7 +83,7 @@ class VectorStore:
     @property
     def active_manifest(self) -> dict:
         self._refresh_active()
-        return dict(self._manifest or read_active_manifest())
+        return dict(self._manifest or read_active_manifest(self._domain))
 
     def add(self, ids, documents, embeddings, metadatas) -> None:
         self.collection.add(ids=ids, documents=documents, embeddings=embeddings, metadatas=metadatas)
@@ -79,6 +99,7 @@ class VectorStore:
         user_id: str | None = None,
         channel_id: str | None = None,
         admin: bool = False,
+        query_text: str | None = None,
     ) -> list[dict]:
         self._refresh_active()
         total = self.collection.count()
@@ -89,15 +110,15 @@ class VectorStore:
         docs = (res.get("documents") or [[]])[0]
         metas = (res.get("metadatas") or [[]])[0]
         dists = (res.get("distances") or [[]])[0]
-        hits: list[dict] = []
+        candidates: list[dict] = []
         for document, metadata, distance in zip(docs, metas, dists):
             metadata = metadata or {}
             if not document_access_allowed(metadata, user_id, channel_id, admin=admin):
                 continue
-            hits.append({"text": document, "metadata": metadata, "distance": distance})
-            if len(hits) >= top_k:
-                break
-        return hits
+            candidates.append({"text": document, "metadata": metadata, "distance": distance})
+        if config.hybrid_retrieval_enabled and query_text and len(candidates) > 1:
+            candidates = hybrid_rerank(query_text, candidates)
+        return candidates[:top_k]
 
     def count(self) -> int:
         self._refresh_active()

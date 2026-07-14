@@ -19,67 +19,98 @@
 | Windows automation | `.env` loading, dynamic model, log rotation, no broad app.py kill | `scripts/common.ps1`, `nightly_ingest.ps1` |
 | Preflight | Configuration, dependency, ACL, probe, Ollama checks | `scripts/preflight.py` |
 | Core tests | ACL, PII, chunking, deterministic IDs, atomic manifest | `tests/test_core.py` |
+| Event idempotency | SQLite unique-constraint dedup, survives process restart, TTL cleanup | `src/slack/event_store.py` |
+| Per-user rate limiting | Token bucket + max-concurrent-per-user, wider admin quota | `src/slack/rate_limiter.py` |
+| Hybrid retrieval (opt-in) | RRF fusion of dense rank and BM25 rank within the dense overfetch window | `src/rag/bm25.py`, `src/rag/vectorstore.py` |
+| Threshold calibration tooling | Precision/recall/F1 sweep over labeled queries to pick `DISTANCE_MAX` | `scripts/calibrate_thresholds.py` |
+| Security-domain isolation (opt-in) | Physically separate Chroma collection per document-ACL `domain`, per-domain independent rebuild/validate/rollback | `src/security/domains.py`, `src/rag/index_manager.py`, `src/rag/vectorstore.py`, `scripts/ingest.py`, `scripts/rollback_index.py` |
 
 ## 2. Design-complete but not fully implemented
 
-### 2.1 Security-domain collection isolation
+### 2.1 Security-domain collection isolation — implemented (opt-in)
 
-Current document ACL is enforced after vector retrieval. It prevents restricted text from entering the LLM context, but retrieval quality can decline when restricted hits dominate the overfetch set.
+Set `SECURITY_DOMAIN_ISOLATION=true` and define `config/security-domains.json`
+(see `config/security-domains.example.json`) to route documents into
+physically separate Chroma collections by the document ACL's `domain` field
+(`config/document-acl.example.json`, defaults to `"public"`).
 
-Recommended next design:
+- `src/security/domains.py` resolves which domains a user/channel may query;
+  admins get all configured domains.
+- `src/rag/index_manager.py` and `src/rag/vectorstore.py` are domain-aware:
+  each domain gets its own versioned pointer file (`active_index__<domain>.json`)
+  and collection namespace, so hot-reload, rollback, and retention all work
+  per domain, independent of other domains.
+- `scripts/ingest.py` partitions chunks by domain and builds/validates/activates
+  each domain's collection independently — a validation failure in one domain
+  does not block another domain's activation (the whole point of isolation is
+  reducing blast radius). `scripts/rollback_index.py` takes `--domain` to roll
+  back one domain without touching the others.
+- `src/rag/pipeline.py` queries only the domains a user is allowed to see,
+  merges results by dense distance across domains, then (if
+  `HYBRID_RETRIEVAL_ENABLED`) applies the same RRF fusion as the
+  single-collection path (§2.4) on the merged set.
+- The existing user/channel document ACL (`document_access_allowed`) still
+  runs inside each domain query as a second layer — domain isolation narrows
+  which collections are ever touched, it does not replace the per-document check.
 
-```text
-public/internal collection
-support collection
-finance collection
-executive collection
-        │
-        ▼
-Access resolver selects permitted collection set
-        │
-        ▼
-Parallel retrieval per collection
-        │
-        ▼
-Global rerank and top-k merge
-```
+Default (`SECURITY_DOMAIN_ISOLATION=false`) behavior is completely unchanged:
+single collection, no domain routing, no new files written.
 
-This also reduces the blast radius of metadata or application-layer ACL defects.
+Not implemented: `--append` incremental ingestion is not domain-aware yet (it
+still appends to the single default-domain collection regardless of the flag,
+with a printed warning) — only full rebuilds (`scripts/ingest.py` without
+`--append`) support domain routing.
 
-### 2.2 Persistent Slack event idempotency
+### 2.2 Persistent Slack event idempotency — implemented
 
-Current duplicate event cache is in memory and holds the latest 1,000 IDs. A process restart can allow Slack retries to be processed again.
+`src/slack/event_store.py` now backs deduplication with a SQLite table
+(`event_id` unique, `received_at`) instead of an in-memory deque, so a process
+restart no longer allows Slack retries to be reprocessed. `EVENT_STORE_PATH`
+and `EVENT_STORE_RETENTION_DAYS` (default 7) control location and TTL cleanup,
+which runs once at handler registration.
 
-Recommended implementation:
+Not implemented: per-event `status`/`response_ts` audit columns — the current
+table only proves "seen or not," not full request/response audit history.
+That remains future work if audit-grade traceability is needed (see §2.5).
 
-- SQLite table: `event_id`, `received_at`, `status`, `response_ts`
-- unique constraint on `event_id`
-- transactionally insert before queueing
-- TTL cleanup after 7 days
-- mark completed/failed for audit
+### 2.3 Per-user rate limiting — implemented (fair scheduling not implemented)
 
-### 2.3 Per-user rate limiting and fair scheduling
+`src/slack/rate_limiter.py` adds a per-user token bucket
+(`RATE_LIMIT_PER_USER_PER_MIN`, `RATE_LIMIT_BURST`) and a
+max-concurrent-per-user cap (`MAX_CONCURRENT_PER_USER`, default 1) so one user
+can no longer occupy every worker slot. Admins get a separate, wider quota
+(`RATE_LIMIT_ADMIN_PER_MIN`).
 
-The global bounded queue prevents resource exhaustion but one user can occupy all slots.
+Not implemented: the global queue is still FIFO, not split per user with
+round-robin dispatch. The rate limit and concurrency cap bound how much of the
+queue one user can consume, but a burst of distinct users can still queue
+ahead of a slower one. Round-robin dispatch remains future work if that proves
+insufficient in practice.
 
-Recommended implementation:
+### 2.4 Hybrid retrieval and reranking — partially implemented
 
-- token bucket per Slack user
-- maximum one active generation per user
-- global queue split by user and round-robin dispatcher
-- administrator-specific higher quota
+`src/rag/bm25.py` (dependency-free, Hangul-bigram-aware Okapi BM25) and
+`src/rag/vectorstore.py`'s `_hybrid_rerank` now fuse dense rank and BM25 rank
+via reciprocal rank fusion, gated by `HYBRID_RETRIEVAL_ENABLED` (default off).
+`scripts/calibrate_thresholds.py` computes precision/recall/F1 over labeled
+queries to help choose `DISTANCE_MAX`.
 
-### 2.4 Hybrid retrieval and reranking
+Scoped differently from the original recommendation, deliberately:
 
-Current retrieval is dense vector search only.
-
-Recommended implementation:
-
-- Korean-aware BM25 index
-- dense top 30 + BM25 top 30
-- reciprocal rank fusion
-- local cross-encoder reranker top 20 → top 5
-- thresholds calibrated from labeled queries rather than fixed intuition
+- BM25 is computed only over the dense overfetch candidate window (already
+  fetched for the existing ACL filter step), not a separately maintained
+  full-corpus BM25 index. This avoids a second index to keep in sync with the
+  versioned Chroma collections, at the cost of not surfacing BM25-only matches
+  that dense search misses entirely.
+- No local cross-encoder reranker: adding one means a new heavy ML dependency
+  and a model download, and without a labeled evaluation set in this
+  environment there was no way to validate it actually improves ranking here.
+  `scripts/calibrate_thresholds.py` gives an operator the tooling to build
+  that evaluation set first.
+- The confidence gate (`hits[0].distance` vs `DISTANCE_MAX`) still reads the
+  literal dense distance of whichever hit ends up ranked first after fusion —
+  it was not redefined against a fused score, since that would change
+  hallucination-avoidance behavior without empirical calibration.
 
 ### 2.5 Immutable audit logging
 
@@ -120,6 +151,8 @@ The package includes pure logic tests, but the following require a controlled te
 ## 3. Recommended release gates
 
 ### Gate A — Internal pilot
+
+Step-by-step execution order: [`docs/gate-a-checklist.md`](gate-a-checklist.md).
 
 - Preflight passes
 - allowlist configured

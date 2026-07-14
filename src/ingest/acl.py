@@ -4,9 +4,12 @@ DOCUMENTS_PATH/.rag-acl.json 예시:
 {
   "defaults": {"users": ["*"], "channels": ["*"], "sensitivity": "internal"},
   "rules": [
-    {"pattern": "finance/**", "users": ["U123"], "channels": ["C_FINANCE"]}
+    {"pattern": "finance/**", "users": ["U123"], "channels": ["C_FINANCE"], "domain": "finance"}
   ]
 }
+
+"domain"은 SECURITY_DOMAIN_ISOLATION=true일 때만 의미가 있다(config/security-domains.json
+정책과 함께 별도 Chroma 컬렉션 라우팅에 사용된다). 지정하지 않으면 "public"이 기본값이다.
 """
 from __future__ import annotations
 
@@ -45,6 +48,7 @@ def resolve_acl(policy: dict, relative_path: str) -> dict[str, str]:
         "acl_users": _join(defaults.get("users")),
         "acl_channels": _join(defaults.get("channels")),
         "sensitivity": str(defaults.get("sensitivity", "internal")),
+        "domain": str(defaults.get("domain") or "public"),
     }
     # 규칙은 위에서 아래로 적용하며, 뒤 규칙이 앞 규칙을 덮어쓴다.
     for rule in policy.get("rules", []):
@@ -60,4 +64,6 @@ def resolve_acl(policy: dict, relative_path: str) -> dict[str, str]:
                 resolved["acl_channels"] = _join(rule.get("channels"))
             if "sensitivity" in rule:
                 resolved["sensitivity"] = str(rule.get("sensitivity") or "internal")
+            if "domain" in rule:
+                resolved["domain"] = str(rule.get("domain") or "public")
     return resolved

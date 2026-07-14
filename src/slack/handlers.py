@@ -9,7 +9,6 @@ import os
 import threading
 import time
 import uuid
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from logging.handlers import RotatingFileHandler
 
@@ -20,8 +19,9 @@ from src.ingest.slack_exporter import clean_slack_text
 from src.rag.pipeline import RagPipeline
 from src.security.access import is_admin, safe_log_id, slack_access_allowed
 from src.security.pii import mask_pii
+from src.slack.event_store import cleanup_older_than, is_duplicate
+from src.slack.rate_limiter import RateLimiter
 
-_MAX_SEEN = 1000
 _STATUS_KEYWORDS = {"ping", "핑", "status", "상태", "헬스", "헬스체크", "살아있니", "/ping", "/status"}
 _QA_LOG = os.path.join("data", "logs", "qa.log")
 _FEEDBACK_LOG = os.path.join("data", "logs", "feedback.log")
@@ -116,12 +116,11 @@ def _augment_with_thread(client, event: dict, question: str, max_chars: int = 20
 
 
 def register_handlers(app: App, pipeline: RagPipeline) -> None:
-    seen_order: deque[str] = deque()
-    seen_set: set[str] = set()
-    seen_lock = threading.Lock()
+    cleanup_older_than(config.event_store_retention_days)
 
     executor = ThreadPoolExecutor(max_workers=config.worker_count, thread_name_prefix="rag-worker")
     capacity = threading.BoundedSemaphore(config.worker_count + config.worker_queue_size)
+    limiter = RateLimiter()
 
     try:
         auth = app.client.auth_test()
@@ -130,18 +129,6 @@ def register_handlers(app: App, pipeline: RagPipeline) -> None:
     except Exception:  # noqa: BLE001
         bot_user_id = None
         bot_id = None
-
-    def is_duplicate(key: str | None) -> bool:
-        if not key:
-            return False
-        with seen_lock:
-            if key in seen_set:
-                return True
-            seen_set.add(key)
-            seen_order.append(key)
-            if len(seen_order) > _MAX_SEEN:
-                seen_set.discard(seen_order.popleft())
-        return False
 
     def denied(say, thread_ts: str | None) -> None:
         say("⛔ 이 봇을 사용할 권한이 없습니다. 관리자에게 사용자·채널 허용 목록 등록을 요청해 주세요.", thread_ts=thread_ts)
@@ -183,18 +170,26 @@ def register_handlers(app: App, pipeline: RagPipeline) -> None:
             _log_qa(user, channel, question, f"[오류 ID {incident}]", elapsed)
         finally:
             capacity.release()
+            limiter.release_concurrency(user)
 
     def status_reply() -> str:
         health = pipeline.health()
         if health.get("ollama_ok") and health.get("chunks", 0) > 0:
-            activated = str(health.get("activated_at") or "?")
-            if activated != "?":
-                activated = activated[:19].replace("T", " ") + " UTC"
+            index_line = f"• 활성 인덱스: {health.get('chunks')}청크"
+            domains = health.get("domains")
+            if domains:
+                per_domain = ", ".join(f"{name} {info.get('chunks', '?')}청크" for name, info in sorted(domains.items()))
+                index_line = f"• 활성 인덱스(도메인별): {per_domain}"
+            else:
+                activated = str(health.get("activated_at") or "?")
+                if activated != "?":
+                    activated = activated[:19].replace("T", " ") + " UTC"
+                index_line += f" / 갱신 {activated}"
             return (
-                f"✅ {config.bot_name} 정상 동작 중입니다.\n"
+                f"✅ {config.bot_name} 정상 동작 중입니다. (v{health.get('version', '?')})\n"
                 f"• 생성: {health['chat_model']} ({health['backend']})\n"
                 f"• 임베딩: {health['embed_model']} (ollama)\n"
-                f"• 활성 인덱스: {health.get('chunks')}청크 / 갱신 {activated}"
+                f"{index_line}"
             )
         return (
             "⚠️ 봇 프로세스는 실행 중이지만 임베딩 서버 또는 인덱스 상태가 비정상입니다.\n"
@@ -219,7 +214,14 @@ def register_handlers(app: App, pipeline: RagPipeline) -> None:
         if normalized in _STATUS_KEYWORDS:
             say(status_reply(), thread_ts=thread_ts)
             return
+        if not limiter.allow(user, admin=is_admin(user)):
+            say("⏳ 질문이 너무 잦습니다. 잠시 후 다시 시도해 주세요.", thread_ts=thread_ts)
+            return
+        if not limiter.try_acquire_concurrency(user):
+            say("⏳ 이미 처리 중인 질문이 있습니다. 완료 후 다시 시도해 주세요.", thread_ts=thread_ts)
+            return
         if not capacity.acquire(blocking=False):
+            limiter.release_concurrency(user)
             say(
                 "⏳ 현재 처리 대기열이 가득 찼습니다. 잠시 후 다시 질문해 주세요.",
                 thread_ts=thread_ts,
@@ -229,6 +231,7 @@ def register_handlers(app: App, pipeline: RagPipeline) -> None:
         try:
             executor.submit(answer_job, question, say, started, user, channel, thread_ts)
         except Exception:  # noqa: BLE001
+            limiter.release_concurrency(user)
             capacity.release()
             raise
 
