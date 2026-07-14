@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.1.0
 
 - Added persistent (SQLite) Slack event idempotency, replacing the in-memory dedup cache.
 - Added per-user rate limiting (token bucket) and per-user concurrency cap.

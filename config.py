@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # CHANGELOG.md 헤딩 및 릴리즈 태그와 동기화한다.
-__version__ = "2.0.0-hardening"
+__version__ = "2.1.0"
 
 
 def _csv(name: str) -> tuple[str, ...]:
